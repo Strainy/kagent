@@ -1,0 +1,64 @@
+name: Kind DNS under NetworkPolicy
+on:
+  push:
+    branches: [jstrain/kind-dns]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Inspect host networking support
+        run: |
+          uname -r
+          grep -E 'CONFIG_(NF_CT_NETLINK|NF_CONNTRACK_LABELS|NETFILTER_NETLINK_(QUEUE|GLUE_CT))\b' "/boot/config-$(uname -r)"
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376
+        with:
+          version: v0.33.0
+          cluster_name: dns
+          node_image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+      - name: Verify DNS responses through ingress isolation
+        shell: bash
+        run: |
+          kubectl -n kube-system get ds kindnet -o wide
+          kubectl -n kube-system rollout status deployment/coredns --timeout=120s
+          kubectl create namespace lookup
+          kubectl -n lookup run resolver --image=registry.k8s.io/e2e-test-images/jessie-dnsutils:1.7 --command -- sleep 480
+          kubectl -n lookup wait pod/resolver --for=condition=Ready --timeout=120s
+          expected=$(kubectl get service kubernetes -o jsonpath='{.spec.clusterIP}')
+          lookup() {
+            kubectl -n lookup exec resolver -- dig +short +retry=0 +timeout=2 kubernetes.default.svc.cluster.local.
+          }
+          check() {
+            for attempt in {1..15}; do
+              status=0
+              result=$(lookup) || status=$?
+              echo "Attempt $attempt, exit $status, response $result"
+              if [[ $1 == blocked && $status == 9 ]] ||
+                 [[ $1 == reachable && $status == 0 && $result == "$expected" ]]; then
+                return 0
+              fi
+              sleep 1
+            done
+            return 1
+          }
+          check reachable
+          kubectl -n lookup create -f - <<'POLICY'
+          apiVersion: networking.k8s.io/v1
+          kind: NetworkPolicy
+          metadata:
+            name: isolation
+          spec:
+            podSelector: {}
+            policyTypes: [Egress, Ingress]
+          POLICY
+          check blocked
+          kubectl -n lookup patch netpol isolation --type=json -p='[{"op":"remove","path":"/spec/policyTypes/0"}]'
+          kubectl -n lookup get netpol isolation -o yaml
+          check reachable
+      - name: Inspect policy rules
+        if: always()
+        run: |
+          lsmod | grep -E 'conntrack|nfnetlink' || true
+          docker exec dns-control-plane nft list ruleset | grep -E 'ct label|queue flags' || true
